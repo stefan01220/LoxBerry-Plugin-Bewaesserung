@@ -48,6 +48,7 @@ require_once __DIR__ . '/meldung.php';     // Statusmeldungen an SignalBot (seit
 require_once __DIR__ . '/sicherung.php';
 require_once __DIR__ . '/schaubild.php';
 require_once __DIR__ . '/haus_bereiche.php';     // gemeinsame Bereiche unter haus/ (seit 0.9.63, Regeln/07)
+require_once __DIR__ . '/gesund.php';
 
 
 /* Den LoxBerry-Wurzelordner ohne festen Systempfad bestimmen.
@@ -265,14 +266,20 @@ function bw_json_lesen($pfad)
  */
 function bw_json_schreiben($pfad, $daten, $rechte = null)
 {
-    $o = dirname($pfad);
-    if (!is_dir($o) && !@mkdir($o, 0775, true) && !is_dir($o)) { return false; }
     $j = json_encode($daten, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     if ($j === false) {
         bw_log('Schreibfehler ' . basename($pfad) . ': ' . json_last_error_msg()
              . ' - die Datei bleibt unveraendert.');
         return false;
     }
+    return bw_text_schreiben($pfad, $j, $rechte);
+}
+
+/** Der fertige Text dazu, unteilbar. */
+function bw_text_schreiben($pfad, $j, $rechte = null)
+{
+    $o = dirname($pfad);
+    if (!is_dir($o) && !@mkdir($o, 0775, true) && !is_dir($o)) { return false; }
     $tmp = $pfad . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
     // 0.9.49: erst die Rechte, dann der Inhalt - in der Konfiguration stehen Token (Bauart ansage_letzte_merken()).
     if ($rechte !== null) {
@@ -385,19 +392,18 @@ function bw_config_hat_inhalt($d)
  * Sonst ist die Ursache nach der Heilung nicht mehr zu sehen. Eine Datei,
  * die nur Leerraum, "{}" oder "[]" enthaelt, traegt nichts, was sich
  * aufheben liesse - fuer sie entsteht keine Nebendatei. Die Rechte bleiben
- * 0600: in der Konfiguration steht das Aktionstoken.
+ * 0600: in der Konfiguration steht das Aktionstoken. Rueckgabe: der Name der
+ * Nebendatei oder ''; ins Protokoll schreibt der Aufrufer.
  */
-function bw_config_beiseite($pfad, $grund, $wer = 'Die Konfiguration')
+function bw_config_beiseite($pfad)
 {
-    if (!is_file($pfad)) { return; }
+    if (!is_file($pfad)) { return ''; }
     $rest = preg_replace('/\s+/', '', (string) @file_get_contents($pfad));
-    if ($rest === '' || $rest === '{}' || $rest === '[]') { return; }
+    if ($rest === '' || $rest === '{}' || $rest === '[]') { return ''; }
     $beiseite = $pfad . '.kaputt.' . date('Ymd_His');
-    if (!is_file($beiseite) && @rename($pfad, $beiseite)) {
-        @chmod($beiseite, 0600);
-        bw_log($wer . ' ' . $grund . ' und liegt jetzt als '
-             . basename($beiseite) . ' daneben.');
-    }
+    if (is_file($beiseite) || !@rename($pfad, $beiseite)) { return ''; }
+    @chmod($beiseite, 0600);
+    return basename($beiseite);
 }
 
 /**
@@ -419,10 +425,13 @@ function bw_config($erzeugen = true)
             /* Die kaputte Datei bleibt liegen, statt beim naechsten Speichern
              * ueberbuegelt zu werden - sonst ist die Ursache nicht mehr zu
              * sehen. */
-            bw_config_beiseite($p['config'], 'war unlesbar');
-            $daten = bw_config_heilen($p);
+            $weg = bw_config_beiseite($p['config']);
+            $daten = bw_config_heilen($p, $weg);
             if ($daten !== null) { list($lage, $daten) = bw_json_lage($p['config']); }
-            else { $daten = array(); }
+            else {
+                $daten = array();
+                if ($weg !== '') { bw_log('Die Konfiguration war unlesbar und liegt jetzt als ' . $weg . ' daneben.'); }
+            }
         }
     } elseif (!bw_config_hat_inhalt($daten)) {
         /* 'fehlt', 'leer', 'neu' ("{}") - und auch ein lesbares 'ok' ohne
@@ -433,10 +442,8 @@ function bw_config($erzeugen = true)
          * bw_token() legt wie bisher ein neues Token an. */
         bw_config_zustand($lage);
         if ($erzeugen) {
-            if (bw_zweitschrift_taugt($p['sicherung'])) {
-                bw_config_beiseite($p['config'], 'trug kein Aktionstoken');
-            }
-            $g = bw_config_heilen($p);
+            $weg = bw_zweitschrift_taugt($p['sicherung']) ? bw_config_beiseite($p['config']) : '';
+            $g = bw_config_heilen($p, $weg);
             if ($g !== null) { list($lage, $daten) = bw_json_lage($p['config']); }
         }
     } else {
@@ -445,23 +452,25 @@ function bw_config($erzeugen = true)
     return array_merge(bw_vorgaben(), is_array($daten) ? $daten : array());
 }
 
-/** Einmal aus der Zweitschrift zuruecklesen, einmal melden. */
-function bw_config_heilen($p)
+/** Einmal Byte fuer Byte aus der Zweitschrift zurueckholen, einmal melden; $weg ist der Name der Nebendatei. */
+function bw_config_heilen($p, $weg = '')
 {
     static $getan = false;
     if ($getan || !bw_zweitschrift_taugt($p['sicherung'])) { return null; }
     $getan = true;
-    $d = bw_json_lesen($p['sicherung']);
-    if (!$d) { return null; }
-    if (!bw_json_schreiben($p['config'], $d, 0600)) {
+    $text = (string) @file_get_contents($p['sicherung']);
+    $d = json_decode($text, true);
+    if (!is_array($d) || !$d) { return null; }
+    $daneben = $weg !== '' ? ' Der bisherige Stand liegt als ' . $weg . ' daneben.' : '';
+    if (!bw_text_schreiben($p['config'], $text, 0600)) {
         bw_log('Die Konfiguration liess sich nicht aus der Zweitschrift '
-             . 'zurueckschreiben.');
+             . 'zurueckschreiben.' . $daneben);
         return null;
     }
     bw_config_zustand('zweitschrift');
     bw_log('Die Konfiguration trug kein Aktionstoken und wurde aus der '
-         . 'Zweitschrift zurueckgeholt. Die Ursache besteht moeglicherweise '
-         . 'fort.');
+         . 'Zweitschrift zurueckgeholt.' . $daneben . ' Die Ursache besteht '
+         . 'moeglicherweise fort.');
     return $d;
 }
 
@@ -668,9 +677,8 @@ function bw_config_datei_schreiben($config, $zweit, $cfg)
      * Fehlschlag hier heisst, dass es beim naechsten Schaden nichts zu holen
      * gibt. */
     if (isset($cfg['aktionstoken']) && trim((string) $cfg['aktionstoken']) !== '') {
-        if (@copy($config, $zweit)) {
-            @chmod($zweit, 0600);
-        } else {
+        $text = @file_get_contents($config);
+        if (!is_string($text) || !bw_text_schreiben($zweit, $text, 0600)) {
             bw_log('Die Zweitschrift ' . basename($zweit)
                  . ' liess sich nicht erneuern.');
         }
@@ -750,10 +758,7 @@ function bw_pflanzen()
 
 function bw_zonen()
 {
-    /* Erst heilen, dann lesen - wie bei der Konfiguration. Merkwort ist
-     * 'zonen': eine Zweitschrift ohne diesen Schluessel ist keine. */
-    bw_datei_heilen('zonen', 'sicherung_zonen', 'zonen');
-    $d = bw_json_lesen(bw_paths()['zonen']);
+    $d = bw_datei_lesen('zonen', 'sicherung_zonen');
     return isset($d['zonen']) && is_array($d['zonen']) ? $d['zonen'] : array();
 }
 
@@ -786,10 +791,7 @@ function bw_zone($schluessel)
 
 function bw_quellen()
 {
-    /* Merkwort ist 'felder': die Zuordnung ohne sie ist leer und taugt
-     * nicht als Zweitschrift. */
-    bw_datei_heilen('quellen', 'sicherung_quellen', 'felder');
-    return bw_json_lesen(bw_paths()['quellen']);
+    return bw_datei_lesen('quellen', 'sicherung_quellen');
 }
 /* 0600: in 'http_url' kann eine Adresse der Form
  * http://benutzer:kennwort@station/... stehen - bei Wetterstationen im
@@ -816,50 +818,47 @@ function bw_zweitschrift_ziehen($was, $wohin)
 {
     $p = bw_paths();
     if (!isset($p[$was], $p[$wohin]) || !is_file($p[$was])) { return false; }
-    if (@copy($p[$was], $p[$wohin])) {
-        @chmod($p[$wohin], 0600);
-        return true;
-    }
+    $text = @file_get_contents($p[$was]);
+    if (is_string($text) && bw_text_schreiben($p[$wohin], $text, 0600)) { return true; }
     bw_log('Die Zweitschrift ' . basename($p[$wohin]) . ' liess sich nicht erneuern.');
     return false;
 }
 
 /**
- * Eine beschaedigte oder fehlende Datei einmal aus ihrer Zweitschrift holen.
- *
- * Dieselbe Bauart wie bw_config_heilen(): nach INHALT entscheiden (traegt
- * die Zweitschrift das Merkwort?), einmal wiederherstellen, einmal melden.
- * Der statische Riegel je Datei verhindert, dass ein Seitenaufbau mit
- * mehreren Lesevorgaengen dieselbe Meldung mehrfach schreibt.
+ * zonen.json oder quellen_zuordnung.json lesen. Traegt die Datei nichts (fehlt, leer, "{}", "[]", unlesbar) und die
+ * Zweitschrift etwas - derselbe Massstab wie in preupgrade.sh und postinstall.sh -, kommt sie einmal Byte fuer Byte
+ * zurueck; ein beschaedigter Stand bleibt als <datei>.kaputt.<zeit> daneben. Mit bw_nur_lesen() und waehrend einer
+ * Aktualisierung wird nichts geschrieben, gelesen wird dann die Zweitschrift.
  */
-function bw_datei_heilen($was, $wohin, $merkwort)
+function bw_datei_lesen($was, $wohin)
 {
     static $getan = array();
-    if (isset($getan[$was])) { return false; }
     $p = bw_paths();
-    if (!isset($p[$was], $p[$wohin])) { return false; }
-    list($lage, $_d) = bw_json_lage($p[$was]);
-    if ($lage === 'ok') { return false; }
-    $z = bw_json_lesen($p[$wohin]);
-    if (!is_array($z) || !array_key_exists($merkwort, $z)) { return false; }
+    list($lage, $d) = bw_json_lage($p[$was]);
+    if ($d) { return $d; }
+    $text = is_file($p[$wohin]) ? (string) @file_get_contents($p[$wohin]) : '';
+    $z = json_decode($text, true);
+    if (!is_array($z) || !$z) { return $d; }
+    if (isset($getan[$was]) || bw_nur_lesen() || bw_upgrade_marke()[1]) { return $z; }
     $getan[$was] = true;
-    /* Der verdraengte Stand bleibt als <datei>.kaputt.<zeit> (0600) liegen,
-     * wie bei der Konfiguration (bw_config_beiseite()). Bis 0.9.32 wurde eine
-     * unlesbare zonen.json oder quellen_zuordnung.json einfach
-     * ueberschrieben, und die Ursache war nicht mehr zu sehen (in WSL
-     * gemessen, Pruefung-Bewaesserung-0.9.33, Fall P11b). Eine Datei, die
-     * nur Leerraum, "{}" oder "[]" traegt, bleibt ohne Nebendatei. */
-    bw_config_beiseite($p[$was], 'war ' . $lage, basename($p[$was]));
-    if (bw_json_schreiben($p[$was], $z, 0600)) {
-        bw_log(basename($p[$was]) . ' war ' . $lage
-             . ' und wurde aus der Zweitschrift zurueckgeholt.');
-        return true;
-    }
-    bw_log(basename($p[$was]) . ' liess sich nicht aus der Zweitschrift zurueckholen.');
-    return false;
+    $weg = bw_config_beiseite($p[$was]);
+    $wort = $lage === 'fehlt' ? 'fehlte' : ($weg !== '' ? 'war beschaedigt' : 'war leer');
+    $ok = bw_text_schreiben($p[$was], $text, 0600);
+    bw_log(basename($p[$was]) . ' ' . $wort . ($ok ? ' und wurde aus der Zweitschrift zurueckgeholt.'
+            : ' und liess sich nicht aus der Zweitschrift zurueckholen.')
+         . ($weg !== '' ? ' Der bisherige Stand liegt als ' . $weg . ' daneben.' : ''));
+    return $z;
 }
 function bw_abbild()       { return bw_json_lesen(bw_paths()['datadir'] . '/abbild.json'); }
 function bw_verlauf()      { return bw_json_lesen(bw_paths()['datadir'] . '/verlauf.json'); }
+
+/** true: in diesem Aufruf wird nichts aus der Zweitschrift geheilt (Healthcheck, unangemeldeter Endpunkt). */
+function bw_nur_lesen($setzen = null)
+{
+    static $an = false;
+    if ($setzen !== null) { $an = (bool) $setzen; }
+    return $an;
+}
 
 function bw_alter()
 {
@@ -1673,6 +1672,12 @@ function bw_dienst_soll()
     return is_file(bw_paths()['datadir'] . '/soll_laufen') ? 1 : 0;
 }
 
+/** Der letzte Start ist gescheitert (Merker aus bin/dienst.sh). */
+function bw_start_gescheitert()
+{
+    return is_file(bw_paths()['datadir'] . '/start_gescheitert');
+}
+
 /**
  * Liegt die Marke "Aktualisierung laeuft"?
  *
@@ -1775,7 +1780,7 @@ function bw_mqtt_zustand()
     };
     return array(
         'gefunden'   => 1,
-        'autostart'  => in_array((string) $hol('Gatewayautostart', 'gatewayautostart'), array('1', 'true'), true) ? 1 : 0,
+        'autostart'  => gesund_autostart($hol('Gatewayautostart', 'gatewayautostart')) ? 1 : 0,
         /* Die FASSUNG des MQTT-Gateways, ab Werk 1. Sie entscheidet, was der
          * Anwender eintragen muss: unter V1 jedes Thema von Hand, ab V2
          * erscheint die Themengruppe von selbst in den Subscriptions.
@@ -4060,75 +4065,16 @@ function bw_mqtt_namen_pruefen($namen = null)
 
 /* ---------------- Gateway V2: Selbsttest der Haken (Nachtwelle N9, 0.9.45) ---------------- */
 
-/**
- * Die Abos des MQTT-Gateways V2 aus config/system/subscriptions.json (Subscriptions[].Id je Thema, Noncached):
- * array(Thema => Noncached ja/nein), null = nicht lesbar. Form wie MGiSmart 1.1.28 mg_v2_abos(), Govee 0.9.30
- * gv_mqtt_v2_haken_lage() und ACTiKamera 1.9.34 (Nachtwelle N4); die Datei liest bw_v2_haken_lage(). Rein.
- */
+/** Die angehakten Themen des MQTT-Gateways V2 (gesund.php): Thema => Noncached, null = nicht lesbar. */
 function bw_v2_abos($daten)
 {
-    if (!is_array($daten)) {
-        return null;
-    }
-    $liste = array();
-    foreach (array('Subscriptions', 'subscriptions') as $s) {
-        if (isset($daten[$s]) && is_array($daten[$s])) {
-            $liste = $daten[$s];
-            break;
-        }
-    }
-    $abo = array();
-    foreach ($liste as $e) {
-        if (!is_array($e)) {
-            continue;
-        }
-        $id = '';
-        foreach (array('Id', 'id', 'Topic', 'topic') as $k) {
-            if (isset($e[$k]) && is_string($e[$k])) {
-                $id = trim($e[$k]);
-                break;
-            }
-        }
-        if ($id === '') {
-            continue;
-        }
-        $nc = false;
-        foreach (array('Noncached', 'noncached') as $k) {
-            if (isset($e[$k]) && is_scalar($e[$k])) {
-                $nc = ($e[$k] === true || in_array(strtolower(trim((string) $e[$k])), array('1', 'true', 'yes', 'on'), true));
-                break;
-            }
-        }
-        $abo[$id] = !empty($abo[$id]) || $nc;
-    }
-    return $abo;
+    return gesund_abos($daten);
 }
 
-/**
- * Soll gegen Ist, rein (liest nichts): array(1|0, fehlt[], noncached_fehlt[], noncached_zu_viel[], angehakt, soll).
- * Soll je Zeile array('thema' => volles Thema, 'name' => Gateway-Name, 'noncached' => bool). Noncached wird in
- * beide Richtungen verglichen: fehlt es, reicht das Gateway einen gleichen Wert nach einem Neustart des Miniservers
- * nicht weiter; steht es zu viel, geht jeder Wert erneut an den Miniserver.
- */
+/** Soll gegen Ist (gesund.php): array(1|0, fehlt, noncached_fehlt, noncached_zu_viel, angehakt, soll). */
 function bw_v2_haken_abgleich(array $soll, array $abo)
 {
-    $fehlt = array();
-    $nc_fehlt = array();
-    $nc_zuviel = array();
-    $da = 0;
-    foreach ($soll as $e) {
-        if (!array_key_exists($e['thema'], $abo)) {
-            $fehlt[] = $e['name'];
-            continue;
-        }
-        $da++;
-        if ($e['noncached'] && !$abo[$e['thema']]) {
-            $nc_fehlt[] = $e['name'];
-        } elseif (!$e['noncached'] && $abo[$e['thema']]) {
-            $nc_zuviel[] = $e['name'];
-        }
-    }
-    return array(($fehlt || $nc_fehlt || $nc_zuviel) ? 0 : 1, $fehlt, $nc_fehlt, $nc_zuviel, $da, count($soll));
+    return gesund_haken_abgleich($soll, $abo);
 }
 
 /**
@@ -4194,6 +4140,90 @@ function bw_v2_haken_lage($cfg = null)
         $txt .= ' ' . sprintf(bw_t('TEST.V2_NC_ZUVIEL'), implode(', ', $nc_zuviel));
     }
     return array($ok, $txt);
+}
+
+/** Schritte der letzten GARDENA-Nacht ohne Handlaeufe ($d: ventil_lauf.json): Zahl je Stand, verbuchte mm, letzter Grund, durch eine
+ *  Sperre ausgelassen, nicht gegossen. */
+function bw_gardena_lauf_zaehlen(array $d)
+{
+    $n = array('geplant' => 0, 'offen' => 0, 'fertig' => 0, 'fehler' => 0, 'verpasst' => 0,
+               'ausgelassen' => 0, 'abgebrochen' => 0);
+    $mm = 0.0;
+    $letzt = '';
+    $sperre = 0;
+    foreach ((isset($d['schritte']) && is_array($d['schritte'])) ? $d['schritte'] : array() as $s) {
+        if (!is_array($s) || !empty($s['alt']) || !empty($s['hand']) || !isset($s['stand']) || !isset($n[$s['stand']])) { continue; }
+        $n[$s['stand']]++;
+        if (isset($s['gebucht']) && (int) $s['gebucht'] === 1 && isset($s['mm'])) { $mm += (float) $s['mm']; }
+        $g = isset($s['grund']) ? (string) $s['grund'] : '';
+        if (in_array($s['stand'], array('fehler', 'verpasst', 'ausgelassen', 'abgebrochen'), true)) {
+            if (strpos($g, 'Sperre') === 0) { $sperre++; continue; }
+            $t = (isset($s['oeffnen']['text']) && $s['stand'] === 'fehler') ? (string) $s['oeffnen']['text'] : $g;
+            $letzt = sprintf('%s: %s', isset($s['name']) ? (string) $s['name'] : '?', $t);
+        }
+    }
+    return array($n, $mm, $letzt, $sperre, $n['fehler'] + $n['verpasst'] + $n['ausgelassen'] + $n['abgebrochen'] - $sperre);
+}
+
+/** Wettergroessen mit eigener Quelle: array(eingerichtet, davon liefern). Zisterne und Bodenfeuchte zaehlen nicht mit. */
+function bw_station_zahl($herkunft)
+{
+    $q = bw_quellen();
+    $n = array(0, 0);
+    foreach (isset($q['felder']) && is_array($q['felder']) ? $q['felder'] : array() as $k => $x) {
+        if (empty($x['weg']) || $k === 'zisterne' || $k === 'bodenfeuchte') { continue; }
+        $n[0]++;
+        if (isset($herkunft[$k]) && $herkunft[$k] === 'station') { $n[1]++; }
+    }
+    return $n;
+}
+
+/** Die Fakten fuer den Healthcheck (gesund.php); schreibt nichts. */
+function bw_gesund_lage()
+{
+    $c = bw_config(false);
+    $p = bw_paths();
+    $kaputt = false;
+    foreach (array('zonen', 'quellen') as $k) {
+        if (bw_json_lage($p[$k])[0] === 'ungueltig') { $kaputt = true; }
+    }
+    $ort = abs((float) $c['breite']) > 0.001 || abs((float) $c['laenge']) > 0.001;
+    $zonen = bw_zonen();
+    $namen = array();
+    if (!$ort) { $namen[] = bw_t('EINST.H_STANDORT'); }
+    if (!$zonen && !$kaputt) { $namen[] = bw_t('REITER.ZONEN'); }
+    $bereit = $ort || $zonen;
+    $alter = bw_alter();
+    $b = array(gesund_b_konfig($kaputt));
+    if (!$bereit) {
+        $b[] = $kaputt ? null : gesund_b_einrichten(gesund_aufzaehlung($namen));
+    } else {
+        $laeuft = !is_dir('/proc') || bw_dienst_pid() > 0;
+        $seit = gesund_dateialter($p['datadir'] . '/dienst.pid');
+        $b[] = gesund_b_fehlt($namen);
+        $b[] = gesund_b_dienst(bw_dienst_soll() || (!$laeuft && bw_start_gescheitert()), $laeuft && bw_dienst_soll());
+        if ($laeuft && bw_dienst_soll()) {
+            /* Bei gestoerter Wetterquelle gilt der letzte gute Plan weiter, aber hoechstens fuer eine Nacht. */
+            $frisch = bw_ok_grenze($c);
+            $b[] = gesund_b_alter('ABRUF', $alter, 86400, $frisch, $seit);
+            $a = bw_abbild();
+            $her = isset($a['herkunft']) && is_array($a['herkunft']) ? $a['herkunft'] : array();
+            list($eigen, $liefern) = bw_station_zahl($her);
+            if ($eigen && $her && !$liefern && $alter >= 0 && $alter <= $frisch
+                    && ($seit < 0 || $seit > $frisch)) {
+                $b[] = array(4, bw_t('GESUND.STATION'));
+            }
+        }
+        $d = !empty($c['gardena_ein']) ? bw_json_lesen($p['datadir'] . '/ventil_lauf.json') : array();
+        $nacht = isset($d['nacht']) && is_string($d['nacht']) ? (int) strtotime($d['nacht']) : 0;
+        if ($nacht > time() - 86400) {
+            $schlecht = bw_gardena_lauf_zaehlen($d)[4];
+            if ($schlecht > 0) { $b[] = array(4, sprintf(bw_t('GESUND.GARDENA'), $schlecht)); }
+        }
+    }
+    $mqtt = !empty($c['mqtt_ein']);
+    return array('bereit' => $bereit, 'befunde' => $b, 'gut' => gesund_gut('ABRUF', $alter),
+        'mqtt' => $mqtt ? 'udp' : '', 'haken' => $mqtt ? bw_v2_haken_soll($c) : null);
 }
 
 /**

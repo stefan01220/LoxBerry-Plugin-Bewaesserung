@@ -46,6 +46,7 @@ eingaben_pruefen();
 error_reporting(E_ALL & ~E_DEPRECATED & ~E_NOTICE);
 require_once __DIR__ . '/bw_lib.php';
 
+bw_nur_lesen(true);
 $bw_cfg = bw_config(false);   // false = NICHTS anlegen, siehe oben
 header('Cache-Control: no-store');
 

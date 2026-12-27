@@ -9,6 +9,8 @@
 # [upgrade_daten] upgrade_daten.sh (neben diesem Skript) den ganzen Datenordner.
 UPGD_ORDNER="$3"; UPGD_WURZEL="$5"
 [ -f "$(dirname "$0")/upgrade_daten.sh" ] || { echo "<FAIL> Der Baustein upgrade_daten.sh fehlt neben $(basename "$0") - das Paket ist unvollstaendig, nichts angefasst."; exit 2; }
+# [upgrade_daten] Einstellungen und Dienstmerker festhalten; nach einem abgebrochenen Update zuerst dessen Stand herstellen.
+. "$(dirname "$0")/upgrade_daten.sh" && upgrade_daten_anfang "$UPGD_ORDNER" "$UPGD_WURZEL" "$(dirname "$0")"
 
 ARGV3=$3
 ARGV5=$5
@@ -158,7 +160,8 @@ MERKER="$BASE/config/plugins/$PFOLDER.backup.lief_vorher"
 # und weil der Endpunkt dann einfach den letzten Stand auslieferte, sah es
 # in Loxone nicht nach einem Defekt aus, sondern nach einem ruhigen Garten.
 rm -f "$MERKER"
-if [ -x "$DIENST" ] && "$DIENST" status >/dev/null 2>&1; then
+GESCHEITERT=$(cat "$BASE/data/plugins/$PFOLDER/start_gescheitert" 2>/dev/null)
+if [ -f "$BASE/data/plugins/$PFOLDER/soll_laufen" ] || { [ -x "$DIENST" ] && "$DIENST" status >/dev/null 2>&1; }; then
     : > "$MERKER"
     echo "<INFO> Der Dienst lief - er wird nach dem Update wieder gestartet."
 fi
@@ -219,6 +222,7 @@ else
     fi
     rm -f "$PID"
 fi
+[ -n "$GESCHEITERT" ] && echo "$GESCHEITERT" 2>/dev/null > "$BASE/data/plugins/$PFOLDER/start_gescheitert"
 
 # I2 (Durchgang 30.09.2026): gesichert wird nur, was INHALT traegt, und
 # zwar ueber eine Nebendatei <zweitschrift>.neu, die erst nach cmp und

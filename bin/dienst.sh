@@ -165,6 +165,8 @@ PLOG="$LBHOMEDIR/log/plugins/$PNAME"
 PCONFIG="$LBHOMEDIR/config/plugins/$PNAME"
 PID="$PDATA/dienst.pid"
 SOLL="$PDATA/soll_laufen"
+# Der letzte Start ist gescheitert (Unixzeit).
+GESCHEITERT="$PDATA/start_gescheitert"
 # C5 (Durchgang 30.09.2026): Zeitpunkt des letzten Neustarts durch den
 # Waechter. Stuerzt der Dienst wiederholt ab, startet der Waechter ihn
 # hoechstens alle 600 s neu statt jede Minute. Bauart: BatterieBMS
@@ -454,12 +456,18 @@ ueberzaehlige_beenden() {
     return 0
 }
 
+start_gescheitert() {
+    mkdir -p "$(dirname "$GESCHEITERT")" 2>/dev/null
+    { date +%s > "$GESCHEITERT"; } 2>/dev/null
+}
+
 starten() {
     if ! startsperre_nehmen; then
         echo "Ein anderer Start dieses Plugins laeuft seit ueber 15 Sekunden - jetzt wird nichts gestartet."
         return 0
     fi
     if laeuft; then
+        rm -f "$GESCHEITERT" "$PDATA.upgrade_anfang/merker/"*
         # Trug die PID-Datei ihn nicht, wird die Nummer nachgetragen - und
         # zwar hier, nicht in laeuft(). In die eigene PID-Datei kommt nur
         # eine Nummer, die bw_ist_dienst() argumentweise als eigenen Dienst
@@ -482,25 +490,27 @@ starten() {
     # an Govee 0.9.19 gemessen). Rueckgabewert 0: eine laufende
     # Aktualisierung ist kein Fehlschlag.
     if marke_sperrt; then
-        echo "Eine Aktualisierung dieses Plugins laeuft - jetzt wird nichts gestartet. Lief der Dienst vorher, startet ihn die Installation am Ende selbst; sonst danach den Knopf erneut druecken."
+        echo "Eine Aktualisierung dieses Plugins laeuft - jetzt wird nichts gestartet. Lief der Dienst vorher und wurde er seitdem nicht angehalten, startet ihn die Installation am Ende selbst; sonst danach den Knopf erneut druecken."
         return 0
     fi
     if [ -z "$PY" ] || [ ! -x "$PY" ]; then
         echo "FEHLER: es wurde ueberhaupt kein python3 gefunden - weder unter"
         echo "        $PYVENV noch im Suchpfad. Ohne Python laeuft der Dienst nicht."
+        start_gescheitert
         return 1
     fi
     if [ ! -f "$SKRIPT" ]; then
         echo "FEHLER: $SKRIPT fehlt. Plugin neu installieren."
+        start_gescheitert
         return 1
     fi
     if [ ! -f "$PCONFIG/bewaesserung.json" ]; then
         echo "FEHLER: Konfiguration fehlt ($PCONFIG/bewaesserung.json). Erst die Oberflaeche oeffnen."
         return 1
     fi
-    # Erst hier anlegen: alle Abweisungen stehen davor und schreiben nichts
-    # (F9a: ein wegen der Marke abgewiesener Start legte bis 0.9.30 den
-    # Datenordner in der Upgrade-Luecke wieder an).
+    # Erst nach der Markenpruefung anlegen (F9a: ein wegen der Marke
+    # abgewiesener Start legte bis 0.9.30 den Datenordner in der
+    # Upgrade-Luecke wieder an).
     ordner_anlegen
     if [ "$PY" != "$PYVENV" ]; then
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] Hinweis: die virtuelle Umgebung fehlt, es wird $PY benutzt. Alles laeuft - nur MQTT-Quellen brauchen paho-mqtt." >> "$LOGDATEI"
@@ -525,11 +535,13 @@ starten() {
         if [ "$(cat "$PID" 2>/dev/null)" != "$BW_PID" ]; then
             echo "$BW_PID" > "$PID" 2>/dev/null
         fi
+        rm -f "$GESCHEITERT" "$PDATA.upgrade_anfang/merker/"*
         echo "gestartet (PID $BW_PID)"
         return 0
     fi
     echo "FEHLER: Start fehlgeschlagen - siehe $STARTLOG und $LOGDATEI"
     rm -f "$PID"
+    start_gescheitert
     return 1
 }
 
@@ -547,7 +559,8 @@ starten() {
 # Nummer laengst neu vergeben sein kann.
 anhalten() {
     local ziel rest p i
-    rm -f "$SOLL"
+    rm -f "$SOLL" "$GESCHEITERT"
+    [ -n "${UPGD_LAEUFT:-}" ] || rm -f "$PDATA.upgrade_anfang/merker/"* "$PDATA.upgrade_daten/daten/soll_laufen" "$PCONFIG.backup.lief_vorher"
     ziel=$(bw_dienste_suchen)
     if [ -z "$ziel" ]; then
         rm -f "$PID"
@@ -589,7 +602,12 @@ anhalten() {
 case "$1" in
     start)   starten ;;
     stop)    anhalten ;;
-    restart) anhalten; sleep 1; starten ;;
+    restart)
+        if marke_sperrt; then
+            echo "Eine Aktualisierung dieses Plugins laeuft - der Dienst wurde nicht angefasst. Lief er vorher und wurde er seitdem nicht angehalten, startet ihn die Installation am Ende selbst; sonst danach den Knopf erneut druecken."
+            exit 0
+        fi
+        anhalten; sleep 1; starten ;;
     status)
         # C1: alle gefundenen Nummern, durch Leerzeichen getrennt. Laufen
         # zwei, stehen beide da - die Oberflaeche zeigt dann ein Kreuz (O8).

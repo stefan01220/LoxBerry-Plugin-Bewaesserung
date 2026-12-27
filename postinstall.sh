@@ -317,7 +317,10 @@ chmod 755 "$PBIN"/*.py 2>/dev/null
 
 # ---------- MQTT-Gateway ----------
 MSDATEI="$BASE/config/system/general.json"
-if [ -f "$MSDATEI" ] && grep -q '"Gatewayautostart": *1' "$MSDATEI"; then
+if "$PY3" -c 'import json, sys
+w = json.load(open(sys.argv[1], encoding="utf-8"))["Mqtt"].get("Gatewayautostart")
+an = ("", "1", "true", "yes", "on", "enabled", "enable", "check", "checked", "select", "selected")
+sys.exit(0 if w is None or str(w).strip().lower() in an else 1)' "$MSDATEI" 2>/dev/null; then
     echo "<OK> Das MQTT-Gateway steht auf Autostart."
 else
     echo "<INFO> Das MQTT-Gateway ist nicht auf Autostart. Unter System,"
@@ -465,5 +468,8 @@ else
     echo "<INFO>   5. Reiter MQTT: nachsehen, ob das Abo im Gateway steht (das Plugin bringt es mit)"
     echo "<OK> Installation abgeschlossen."
 fi
+
+# [upgrade_daten] Das Update ist so weit gekommen: den Stand fuer den Abbruchfall abraeumen.
+[ -f "$(dirname "$0")/upgrade_daten.sh" ] && . "$(dirname "$0")/upgrade_daten.sh" && upgrade_daten_fertig "$3" "$5"
 
 exit 0

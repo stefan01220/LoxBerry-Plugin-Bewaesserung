@@ -561,24 +561,8 @@ function bw_gardena_lauf_zeile()
     if (!isset($d['nacht']) || !is_string($d['nacht'])) {
         return bw_pruefzeile(-1, $f, bw_t('TEST.A_GV_LAUF_NIE'));
     }
-    $n = array('geplant' => 0, 'offen' => 0, 'fertig' => 0, 'fehler' => 0, 'verpasst' => 0,
-               'ausgelassen' => 0, 'abgebrochen' => 0);
-    $mm = 0.0;
-    $letzt = '';
-    $sperre = 0;
-    foreach ((isset($d['schritte']) && is_array($d['schritte'])) ? $d['schritte'] : array() as $s) {
-        if (!is_array($s) || !empty($s['alt']) || !isset($s['stand']) || !isset($n[$s['stand']])) { continue; }
-        $n[$s['stand']]++;
-        if (isset($s['gebucht']) && (int) $s['gebucht'] === 1 && isset($s['mm'])) { $mm += (float) $s['mm']; }
-        $g = isset($s['grund']) ? (string) $s['grund'] : '';
-        if (in_array($s['stand'], array('fehler', 'verpasst', 'ausgelassen', 'abgebrochen'), true)) {
-            if (strpos($g, 'Sperre') === 0) { $sperre++; continue; }
-            $t = (isset($s['oeffnen']['text']) && $s['stand'] === 'fehler') ? (string) $s['oeffnen']['text'] : $g;
-            $letzt = sprintf('%s: %s', isset($s['name']) ? (string) $s['name'] : '?', $t);
-        }
-    }
+    list($n, $mm, $letzt, $sperre, $schlecht) = bw_gardena_lauf_zaehlen($d);
     $wann = str_replace('T', ' ', $d['nacht']);
-    $schlecht = $n['fehler'] + $n['verpasst'] + $n['ausgelassen'] + $n['abgebrochen'] - $sperre;
     if ($schlecht > 0) {
         return bw_pruefzeile(0, $f, sprintf(bw_t('TEST.A_GV_LAUF_FEHLER'), bw_e($wann), $n['fertig'],
             $schlecht, bw_e($letzt), $mm));
@@ -686,7 +670,7 @@ function bw_pruefungen()
     } elseif ($pid > 0) {
         $zeilen[] = bw_pruefzeile(1, bw_t('TEST.F_DIENST'),
             bw_e(bw_t('TEST.A_DIENST_LAEUFT')) . ' ' . (int) $pid);
-    } elseif (bw_dienst_soll()) {
+    } elseif (bw_dienst_soll() || bw_start_gescheitert()) {
         $zeilen[] = bw_pruefzeile(0, bw_t('TEST.F_DIENST'), bw_t('TEST.A_DIENST_SOLL_TOT'));
     } else {
         /* Punkt, kein Kreuz: der Dienst steht, WEIL ihn jemand angehalten
@@ -783,12 +767,8 @@ function bw_pruefungen()
         // Wer eine Station eingerichtet hat und NULL Werte von ihr bekommt,
         // hat ein Problem - auch wenn Open-Meteo einspringt. Bis 0.9.7 war
         // das ein Haken, weil irgendeine Quelle geliefert hatte.
-        $bw_qf = bw_quellen();
-        $eingerichtet = 0;
-        foreach ((isset($bw_qf['felder']) && is_array($bw_qf['felder']) ? $bw_qf['felder'] : array()) as $bw_ff) {
-            if (!empty($bw_ff['weg'])) { $eingerichtet++; }
-        }
-        if ($eingerichtet > 0 && $station === 0) {
+        list($eingerichtet, $bw_liefern) = bw_station_zahl($h);
+        if ($eingerichtet > 0 && $bw_liefern === 0) {
             $zeilen[] = bw_pruefzeile(0, bw_t('TEST.F_MESSWERTE'),
                 sprintf(bw_t('TEST.A_MESSWERTE_STUMM'), $eingerichtet, $online));
         } else {

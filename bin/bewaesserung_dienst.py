@@ -479,9 +479,10 @@ def meldungen_pruefen(abbild: dict, cfg: dict) -> list:
     # Waechter schon; hier fehlte er.
     herkunft = abbild.get("herkunft") or {}
     zuordnung = json_lesen(DATEI_QUELLEN)
-    eingerichtet = sum(1 for f in ((zuordnung or {}).get("felder") or {}).values()
-                       if isinstance(f, dict) and f.get("weg"))
-    hat_station = any(w == "station" for w in herkunft.values())
+    felder = [g for g, f in ((zuordnung or {}).get("felder") or {}).items()
+              if isinstance(f, dict) and f.get("weg") and g not in ("zisterne", "bodenfeuchte")]
+    eingerichtet = len(felder)
+    hat_station = any(herkunft.get(g) == "station" for g in felder)
     if herkunft and eingerichtet > 0 and not hat_station:
         zaehler["station"] = int(zaehler.get("station") or 0) + 1
     else:
@@ -1058,6 +1059,10 @@ def zonen() -> list[dict]:
 
 # ------------------------------------------------------------------- MQTT
 
+def bw_autostart(w):
+    return w is None or str(w).strip().lower() in ("", "1", "true", "yes", "on", "enabled", "enable", "check", "checked", "select", "selected")
+
+
 def mqtt_gateway() -> dict:
     """Das MQTT-Gateway ist seit LoxBerry 3 Bestandteil des Systems.
 
@@ -1080,7 +1085,7 @@ def mqtt_gateway() -> dict:
 
     return {
         "gefunden": 1,
-        "autostart": 1 if str(hol("Gatewayautostart", "gatewayautostart")) in ("1", "true", "True") else 0,
+        "autostart": 1 if bw_autostart(hol("Gatewayautostart", "gatewayautostart")) else 0,
         "udpport": int(hol("Udpinport", "udpinport") or 0),
         "broker": str(hol("Brokerhost", "brokerhost") or ""),
         "brokerport": int(hol("Brokerport", "brokerport") or 1883),
