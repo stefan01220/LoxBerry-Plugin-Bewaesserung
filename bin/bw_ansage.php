@@ -15,6 +15,9 @@
  * ihn jeder in der Prozessliste. Er traegt nur den Anlass und Namen, nie ein Token:
  *   {"anlass": "ende",   "zonen": <Zahl>, "vollstaendig": 0|1}
  *   {"anlass": "ventil", "zone": "<Name>", "ventil": "<Geraetename>", "befehl": "oeffnen"|"schliessen"}
+ *      mit "nur_fragen": 1 (gemeldet seit "seit") wird nur gesendet, was in die Sperre fiel oder keinen Broker fand;
+ *      0 heisst dann: ein Meldeweg ist an, 3: keiner. Mit "vorbei": 1 wird nichts mehr nachgeholt. Beides auch fuer sperre.
+ *      Mit "erneut": <Unix-Zeit des ersten Versuchs> wird nichts gelegt, wenn der Anlass seither hinausging.
  *   {"anlass": "sperre", "grund": "frost"|"wind"|"beide"}   (0.9.49)
  *   {"anlass": "sperre", "grund": "zisterne", "zonen": <Zahl>}  (0.9.52: Wasservorrat knapp, Zonen ausgelassen)
  *   {"anlass": "sperre", "grund": "zisterne_gekuerzt", "zonen": <Zahl>}  (0.9.53: nur Teilgaben)
@@ -137,11 +140,21 @@ if ($bw_mk_gilt) {
     exit(3);
 }
 $bw_cf = bw_config(false);
-if (bw_tts($bw_cf)['mode'] === 'aus' && !bw_meld_aktiv($bw_cf)) {     // 0.9.63: auch fuer die Meldung an SignalBot
+$bw_anl = (string) $bw_auftrag['anlass'];
+$bw_s = $bw_anl . ($bw_anl === 'sperre' ? '|' . (string) $bw_auftrag['grund'] : '')
+      . ($bw_anl === 'ventil' ? '|' . (isset($bw_auftrag['ventil']) ? (string) $bw_auftrag['ventil'] : '') . '|' . (isset($bw_auftrag['befehl']) ? (string) $bw_auftrag['befehl'] : '') : '');
+if (!empty($bw_auftrag['vorbei'])) {
+    bw_meld_nachholen($bw_s, 0, time());
+    echo "ANSAGE;STAND=1;KENNUNG=VORBEI\n";
+    exit(0);
+}
+$bw_frage = !empty($bw_auftrag['nur_fragen']);
+if (!meld_anlass_an(bw_meld_block($bw_cf), $bw_anl) && !bw_ansage_anlass_sprache($bw_anl, $bw_cf)
+    && !($bw_frage && !empty($bw_cf['ansage_' . $bw_anl])     // schon angesagt, gerade hoert niemand
+         && ansage_gesprochen($bw_s, isset($bw_auftrag['seit']) ? (int) $bw_auftrag['seit'] : 0, bw_tts($bw_cf), bw_ansage_k()))) {
     echo "ANSAGE;STAND=-2;KENNUNG=AUS\n";
     exit(3);
 }
-$bw_anl = (string) $bw_auftrag['anlass'];
 /* 0.9.49: 'sperre' geht in der Nachtruhe gar nicht erst in die Warteliste, der Sender wuerde sie verwerfen.
  * Rueckgabe 3 sagt dem Dienst: nicht merken, der naechste Rechengang fragt wieder. */
 /* 0.9.62: die Nachtruhe mit den Regeln fuer heute (an Nicht-Schultagen endet sie spaeter). */
@@ -149,8 +162,18 @@ if ($bw_anl === 'sperre' && bw_nachtruhe_heute(bw_ansage_regeln($bw_cf), time(),
     echo "ANSAGE;STAND=-2;KENNUNG=NACHTRUHE\n";
     exit(3);
 }
+if (meld_seither($bw_s, isset($bw_auftrag['erneut']) ? (int) $bw_auftrag['erneut'] : 0, bw_meld_k()['ordner']) !== '') {
+    echo "ANSAGE;STAND=1;KENNUNG=SCHON\n";
+    exit(0);
+}
+$bw_weg = $bw_anl === 'ende' ? '' : bw_meld_nachholen($bw_s, $bw_frage ? 1 : 2, time());
+if ($bw_frage && $bw_weg === '') {
+    echo "ANSAGE;STAND=1;KENNUNG=AN\n";
+    exit(0);
+}
 bw_ansage_token_pflegen($bw_cf);
-bw_ansage_legen(array(array('schluessel' => $bw_anl . ($bw_anl === 'sperre' ? '|' . (string) $bw_auftrag['grund'] : '') . ($bw_anl === 'ventil' ? '|' . (isset($bw_auftrag['ventil']) ? (string) $bw_auftrag['ventil'] : '') . '|' . (isset($bw_auftrag['befehl']) ? (string) $bw_auftrag['befehl'] : '') : ''),
-                              'text' => $bw_text, 'dringend' => $bw_anl === 'ventil')));
+bw_ansage_legen(array(array('schluessel' => $bw_s, 'text' => $bw_text, 'dringend' => $bw_anl === 'ventil')
+                      + ($bw_anl === 'ventil' ? array('sperre_max' => BW_VENTIL_SPERRE_MAX) : array())
+                      + ($bw_weg !== '' ? array('weg' => $bw_weg) : array())));
 echo "ANSAGE;STAND=1;KENNUNG=GELEGT\n";
 exit(0);

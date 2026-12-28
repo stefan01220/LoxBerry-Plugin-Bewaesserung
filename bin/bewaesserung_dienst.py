@@ -64,6 +64,7 @@ import fao56                                        # noqa: E402
 import giessplan                                    # noqa: E402
 import quellen                                      # noqa: E402
 import ventil                                       # noqa: E402
+from meld_merker import merker_lesen, merker_schreiben, merker_wartet  # noqa: E402
 
 
 def lb_wurzel_ermitteln():
@@ -433,43 +434,125 @@ def melden(schwere: int, text: str) -> bool:
         import subprocess
         r = subprocess.run([php, skript, str(int(schwere)), str(text), ORDNER],
                            capture_output=True, text=True, timeout=20)
-        if r.returncode != 0:
+        if r.returncode != 0 or "ABLEGEN" not in r.stdout:
             _LOG.info("Meldung nicht abgelegt: %s",
                       (r.stderr or r.stdout or "").strip()[:200])
             return False
         return True
     except Exception as f:                        # noqa: BLE001
         _LOG.info("Meldung nicht abgelegt (%s): %s", type(f).__name__, f)
-        return False
+        return "ABLEGEN" in str(getattr(f, "stdout", None))
 
 
-def meldungen_pruefen(abbild: dict, cfg: dict) -> list:
-    """Dauerstoerungen melden - nicht jede einzelne Nacht.
+def noch_warten(seit, zuletzt, jetzt) -> bool:
+    """Neuer Versuch nach einer Minute, dann verdoppeln sich die Abstaende bis 15 Minuten."""
+    return 0 <= jetzt - zuletzt < min(900, max(60, zuletzt - seit))
 
-    Zwei Lagen, beide erst nach mehreren Tagen: die Anlage kommt dem Bedarf
-    nicht nach, und die eigene Station liefert nichts mehr. Eine Meldung je
-    Lage und Tag, gemerkt in der Zustandsdatei - sonst steht der
-    Benachrichtigungsbereich nach einer Woche voll mit derselben Zeile.
 
-    AUS ab Werk.
+def _lage_zaehlen(zaehler: dict, lage: str, gestoert: bool, grenze: int, heute: str) -> bool:
+    """Einen Rechengang zaehlen. True = jetzt melden: einmal je Lage und hoechstens einmal je Tag."""
+    alt = int(zaehler.get(lage) or 0)
+    gemeldet = int(zaehler.get(lage + "_gemeldet", 1 if alt >= grenze else 0) or 0)
+    if not gestoert:
+        alt = -1
+        gemeldet = 0
+    zaehler[lage] = alt + 1
+    jetzt = gestoert and not gemeldet and alt + 1 >= grenze and zaehler.get(lage + "_tag") != heute
+    if jetzt:
+        zaehler[lage + "_tag"] = heute
+    zaehler[lage + "_gemeldet"] = 1 if jetzt else gemeldet
+    return jetzt
+
+
+def _merker(datei: str) -> dict:
+    try:
+        d = json.loads(merker_lesen(datei) or "{}")
+    except ValueError:
+        d = {}
+    return d if isinstance(d, dict) else {}
+
+
+def _merker_sichern(datei: str, d: dict) -> None:
+    if not merker_schreiben(datei, json.dumps(d, ensure_ascii=False)):
+        _LOG.error("Konnte %s nicht schreiben.", datei)
+
+
+def zustand_schreiben(neu: dict) -> None:
+    """zustand.json; Meldezaehler und Stationstag bleiben."""
+    alt = _merker(DATEI_ZUSTAND)
+    _merker_sichern(DATEI_ZUSTAND, dict(neu, **{k: alt[k] for k in ("meldezaehler", "stationstag") if k in alt}))
+
+
+_GLOCKE: list = []     # Nebenlauf: [Faden, {Lage: [Text, seit]}, {Lage: abgelegt?}]
+
+
+def _glocke_legen(auftraege: dict, erg: dict) -> None:
+    for lage, (text, _seit) in auftraege.items():
+        erg[lage] = melden(4, text)
+        if not erg[lage]:
+            return
+
+
+def _glocke_ernten(noch: dict, ende: bool = False) -> None:
+    if _GLOCKE and (ende or not _GLOCKE[0].is_alive()):
+        faden, auftraege, erg = _GLOCKE
+        haengt = next((k for k in auftraege if k not in erg), None)
+        if faden.is_alive() and haengt and all(erg.values()):     # liegt beim Webserver: gilt als abgelegt
+            erg = dict(erg, **{haengt: True})
+        _GLOCKE.clear()
+        for lage, auftrag in auftraege.items():
+            if erg.get(lage) and list(noch.get(lage) or [])[:2] == auftrag:
+                del noch[lage]
+
+
+def glocke_uebernehmen(ende: bool = False) -> None:
+    """Das Ergebnis des Nebenlaufs gleich sichern, sonst legt der Dienst die Meldung nach einem Neustart noch einmal ab."""
+    if ende and _GLOCKE:
+        _GLOCKE[0].join(1.0)
+    if _GLOCKE and (ende or not _GLOCKE[0].is_alive()):
+        stand = _merker(DATEI_ZUSTAND)
+        _glocke_ernten((stand.get("meldezaehler") or {}).get("noch") or {}, ende)
+        _merker_sichern(DATEI_ZUSTAND, stand)
+
+
+def meldungen_pruefen(abbild: dict, cfg: dict, laufzeit: float | None = None) -> list:
+    """Dauerstoerungen melden - nicht jeden einzelnen Rechengang.
+
+    Zwei Lagen, beide erst nach der eingestellten Zahl aufeinanderfolgender
+    Rechengaenge: die Anlage kommt dem Bedarf nicht nach (nicht waehrend einer
+    Sperre oder Pause und nicht, wenn nur der Wasservorrat fehlt - der hat seine
+    eigene Meldung), und die eigene Station liefert nichts mehr. Eine
+    Meldung je Lage und hoechstens eine am Tag, gemerkt in der Zustandsdatei.
+
+    laufzeit: Sekunden seit dem Dienststart. Bis zur Grenze, ab der auch der
+    Healthcheck die Station beurteilt, zaehlt ihr Schweigen nicht.
+
+    AUS ab Werk; ausgeschaltet gilt nichts als gemeldet.
     """
+    stand = _merker(DATEI_ZUSTAND)
     if not int(cfg.get("melden_ein") or 0):
+        if stand.pop("meldezaehler", None):
+            _merker_sichern(DATEI_ZUSTAND, stand)
         return []
-    stand = json_lesen(DATEI_ZUSTAND)
-    zaehler = stand.get("meldezaehler") or {}
+    zaehler = dict(stand.get("meldezaehler") or {})
     heute = abbild.get("datum") or ""
     raus = []
+    noch = {k: w for k, w in (zaehler.get("noch") or {}).items()     # nicht abgelegt und die Lage gilt noch
+            if (k != "zisterne" or zaehler.get("zisterne_tag") == heute)
+            and isinstance(w, list) and len(w) == 3 and all(isinstance(x, (int, float)) for x in w[1:])}
+    _glocke_ernten(noch)
 
     plan = abbild.get("plan") or {}
-    if not int(plan.get("reicht") or 0) and int(plan.get("noetige_durchlaeufe") or 0) > 0:
-        zaehler["limit"] = int(zaehler.get("limit") or 0) + 1
-    else:
-        zaehler["limit"] = 0
     grenze = max(1, int(cfg.get("melden_limit_tage") or 3))
-    if zaehler["limit"] == grenze:
-        raus.append((4, "Die Bewaesserung kommt dem Bedarf seit %d Rechengaengen "
+    if int((abbild.get("sperre") or {}).get("aktiv") or 0) \
+            or str(plan.get("grund") or "") in ("zisterne_knapp", "zisterne_gekuerzt"):
+        if not zaehler.get("limit_gemeldet", int(zaehler.get("limit") or 0) >= grenze):
+            zaehler["limit"] = 0
+    elif _lage_zaehlen(zaehler, "limit", not int(plan.get("reicht") or 0)
+                       and int(plan.get("noetige_durchlaeufe") or 0) > 0, grenze, heute):
+        raus.append(("limit", "Die Bewaesserung kommt dem Bedarf seit %d Rechengaengen "
                         "nicht nach (noetig %d, geplant %d)."
-                     % (grenze, plan.get("noetige_durchlaeufe", 0),
+                     % (zaehler["limit"], plan.get("noetige_durchlaeufe", 0),
                         plan.get("durchlaeufe", 0))))
 
     # Wer eine Station eingerichtet hat und NULL Werte von ihr bekommt,
@@ -483,18 +566,15 @@ def meldungen_pruefen(abbild: dict, cfg: dict) -> list:
               if isinstance(f, dict) and f.get("weg") and g not in ("zisterne", "bodenfeuchte")]
     eingerichtet = len(felder)
     hat_station = any(herkunft.get(g) == "station" for g in felder)
-    if herkunft and eingerichtet > 0 and not hat_station:
-        zaehler["station"] = int(zaehler.get("station") or 0) + 1
-    else:
-        zaehler["station"] = 0
+    stumm = bool(herkunft and eingerichtet > 0 and not hat_station)
+    anlauf = laufzeit is not None and laufzeit <= 3 * max(600, min(3600, int(cfg.get("takt") or 300)))
     grenze2 = max(1, int(cfg.get("melden_station_tage") or 2))
-    if zaehler["station"] == grenze2:
-        raus.append((4, "Die eigene Wetterstation liefert seit %d Rechengaengen "
+    if not (stumm and anlauf) and _lage_zaehlen(zaehler, "station", stumm, grenze2, heute):
+        raus.append(("station", "Die eigene Wetterstation liefert seit %d Rechengaengen "
                         "keinen Wert mehr - gerechnet wird mit dem Modell."
-                     % grenze2))
+                     % zaehler["station"]))
 
-    # 0.9.52: knapper Wasservorrat - einmal je Tag, wenn die Rangfolge Zonen auslaesst. Der Tag steht im
-    # Meldezaehler, weil die Dienstschleife nur ihn (und zwei Tagesmarken) in zustand.json uebernimmt.
+    # 0.9.52: knapper Wasservorrat - einmal je Tag, wenn die Rangfolge Zonen auslaesst.
     # 0.9.53: auch, wenn Zonen nur eine gekuerzte Menge bekommen (Teilgabe).
     zi = plan.get("zisterne") or {}
     if (zi.get("ausgelassen") or zi.get("gekuerzt")) and not int((abbild.get("sperre") or {}).get("aktiv") or 0)             and zaehler.get("zisterne_tag") != heute:
@@ -506,15 +586,27 @@ def meldungen_pruefen(abbild: dict, cfg: dict) -> list:
             teile.append("nur ein Teil: %s" % ", ".join(str(x) for x in zi["gekuerzt"]))
         if zi.get("ausgelassen"):
             teile.append("ausgelassen: %s" % ", ".join(str(x) for x in zi["ausgelassen"]))
-        raus.append((4, "Wasservorrat knapp: heute Nacht reicht das Wasser nicht fuer alle Zonen - "
+        raus.append(("zisterne", "Wasservorrat knapp: heute Nacht reicht das Wasser nicht fuer alle Zonen - "
                         "%s." % "; ".join(teile)))
 
+    jetzt = int(time.time())
+    noch.update({lage: [text, jetzt, 0] for lage, text in raus})
+    noch = zaehler["noch"] = {k: w for k, w in noch.items() if k == "zisterne" or zaehler.get(k + "_gemeldet")}
+    zuletzt = max((w[2] for w in noch.values()), default=0)     # ein Versuch fuer alle
+    faellig = {} if _GLOCKE else {k: w[:2] for k, w in noch.items() if not noch_warten(w[1], zuletzt, jetzt)}
+    for k in faellig:
+        noch[k] = faellig[k] + [jetzt]
     stand["meldezaehler"] = zaehler
-    stand["meldetag"] = heute
-    json_schreiben(DATEI_ZUSTAND, stand)
-    for schwere, text in raus:
-        melden(schwere, text)
-    return [t for _s, t in raus]
+    _merker_sichern(DATEI_ZUSTAND, stand)
+    if faellig:
+        # Im Nebenlauf: Ein haengender Webserver haelt den Rechengang so nur zwei Sekunden auf.
+        erg: dict = {}
+        _GLOCKE[:] = [threading.Thread(target=_glocke_legen, args=(faellig, erg), name="glocke", daemon=True), faellig, erg]
+        _GLOCKE[0].start()
+        _GLOCKE[0].join(2.0)
+        _glocke_ernten(noch)
+        _merker_sichern(DATEI_ZUSTAND, stand)
+    return [t for _l, t in raus]
 
 
 def stationslage_protokollieren(abbild: dict) -> bool:
@@ -549,7 +641,7 @@ def stationslage_protokollieren(abbild: dict) -> bool:
     heute = str(abbild.get("datum") or "")
     if not herkunft or not heute:
         return False
-    stand = json_lesen(DATEI_ZUSTAND)
+    stand = _merker(DATEI_ZUSTAND)
     if stand.get("stationstag") == heute:
         return False
 
@@ -582,7 +674,7 @@ def stationslage_protokollieren(abbild: dict) -> bool:
         _LOG.info("Eigene Messquellen: alle %d liefern.", len(eingerichtet))
 
     stand["stationstag"] = heute
-    json_schreiben(DATEI_ZUSTAND, stand)
+    _merker_sichern(DATEI_ZUSTAND, stand)
     return True
 
 
@@ -1004,13 +1096,8 @@ def plan_halten(grund: str, frisch: dict | None = None) -> dict:
 
 
 def zustand_stoerung(text: str) -> None:
-    """zustand.json auf ok=0 - Meldezaehler und Tagesmarken bleiben."""
-    alt_stand = json_lesen(DATEI_ZUSTAND)
-    json_schreiben(DATEI_ZUSTAND, {
-        "ok": 0, "ts": int(time.time()), "fehler": str(text),
-        "meldezaehler": alt_stand.get("meldezaehler") or {},
-        "meldetag": alt_stand.get("meldetag") or "",
-        "stationstag": alt_stand.get("stationstag") or ""})
+    """zustand.json auf ok=0."""
+    zustand_schreiben({"ok": 0, "ts": int(time.time()), "fehler": str(text)})
 
 
 _STOERUNG_GEMELDET = {"zeit": 0.0, "text": ""}
@@ -2344,19 +2431,97 @@ def _ansage_stand() -> dict:
     """Die Wiederholsperre: einmal aus der Datei gelesen, danach im Speicher
     gefuehrt und nach jeder Aenderung geschrieben (unter _ANSAGE_SCHLOSS)."""
     if not _ANSAGE_STAND:
-        d = _still_lesen(DATEI_ANSAGE_SPERRE)
+        d = _merker(DATEI_ANSAGE_SPERRE)
         _ANSAGE_STAND["ende"] = d.get("ende") if isinstance(d.get("ende"), dict) else {}
         _ANSAGE_STAND["ventil"] = d.get("ventil") if isinstance(d.get("ventil"), dict) else {}
         _ANSAGE_STAND["sperre"] = d.get("sperre") if isinstance(d.get("sperre"), dict) else {}
+        _ANSAGE_STAND["noch"] = d.get("noch") if isinstance(d.get("noch"), dict) else {}
     return _ANSAGE_STAND
 
 
 def _ansage_stand_sichern() -> None:
-    if not json_schreiben(DATEI_ANSAGE_SPERRE, {"ende": _ANSAGE_STAND.get("ende") or {},
-                                                "ventil": _ANSAGE_STAND.get("ventil") or {},
-                                                "sperre": _ANSAGE_STAND.get("sperre") or {}}):
-        _LOG.warning("Ansage: die Wiederholsperre liess sich nicht schreiben - sie gilt bis "
-                     "zum Neustart des Dienstes.")
+    _merker_sichern(DATEI_ANSAGE_SPERRE, {k: _ANSAGE_STAND.get(k) or {} for k in ("ende", "ventil", "sperre", "noch")})
+
+
+def _ansage_ventil_frei(name: str, befehl: str) -> bool:
+    """Die Stoerung gilt nicht mehr als gemeldet. False: sie galt es nicht."""
+    with _ANSAGE_SCHLOSS:
+        st = _ansage_stand()
+        je = st["ventil"].get(name)
+        if not isinstance(je, dict) or befehl not in je:
+            return False
+        del je[befehl]
+        if not je:
+            del st["ventil"][name]
+        st["noch"].pop("ventil|%s|%s" % (name, befehl), None)
+        _ansage_stand_sichern()
+    return True
+
+
+def _ansage_schluessel(auftrag: dict) -> str:
+    return "|".join([auftrag["anlass"]] + [auftrag[k] for k in ("ventil", "befehl") if k in auftrag])
+
+
+def _ansage_quittiert(art: str, auftrag: dict) -> int:
+    """Die Bruecke rufen; bis sie antwortet, bleibt der Auftrag fuer ansage_nachholen() stehen."""
+    rc = ansage_rufen(art, auftrag)
+    with _ANSAGE_SCHLOSS:
+        noch = _ansage_stand()["noch"]
+        s = _ansage_schluessel(auftrag)
+        if s in noch and not auftrag.get("nur_fragen"):
+            if rc in (0, 2, 3):
+                del noch[s]
+            else:
+                noch[s]["zuletzt"] = int(time.time())
+            _ansage_stand_sichern()
+    return rc
+
+
+def _ansage_ventil_rufen(art: str, auftrag: dict) -> int:
+    """Die Bruecke rufen; war kein Weg an (Rueckgabe 3), gilt die Stoerung nicht als gemeldet."""
+    rc = _ansage_quittiert(art, auftrag)
+    if rc == 3:
+        _ansage_ventil_frei(auftrag["ventil"], auftrag["befehl"])
+    return rc
+
+
+def ansage_nachholen() -> None:
+    """Ein gestoertes Ventil, dessen Meldung in die Sperre fiel oder keinen Broker fand: noch einmal
+    fragen, solange die Stoerung gilt, sonst abraeumen. Dazu jeder Auftrag, auf den die Bruecke nicht
+    geantwortet hat, das Ende eines Laufs hoechstens zwoelf Stunden lang. Gerufen im Minutentakt, auch
+    ohne neuen Versuch."""
+    jetzt = int(time.time())
+    with _ANSAGE_SCHLOSS:
+        noch = _ansage_stand()["noch"]
+        if "ende" in noch and jetzt - noch["ende"]["seit"] > 43200:
+            del noch["ende"]
+            _ansage_stand_sichern()
+        rufe = [dict(n["auftrag"], erneut=n["seit"]) for n in noch.values()
+                if not noch_warten(n["seit"], n["zuletzt"], jetzt)]
+    for s in merker_wartet(DATADIR):
+        if not s.startswith("ventil|") or s.count("|") < 2:
+            continue
+        name, befehl = s[7:].rsplit("|", 1)
+        with _ANSAGE_SCHLOSS:
+            je = _ansage_stand()["ventil"].get(name)
+            seit = je.get(befehl) if isinstance(je, dict) else None
+        zone = next((str(z.get("name") or "") for z in zonen() if isinstance(z, dict)
+                     and str(z.get("gardena_ventil") or "").strip() == name), "")
+        rufe.append(dict({"anlass": "ventil", "zone": zone, "ventil": name, "befehl": befehl},
+                         **({"vorbei": 1} if seit is None else {"nur_fragen": 1, "seit": seit})))
+    if rufe and not any(f.is_alive() for f in _ANSAGE_FAEDEN):
+        _ansage_starten("ventil", rufe, _ansage_nachrufen)
+
+
+def _ansage_nachrufen(art: str, rufe: list) -> None:
+    for auftrag in rufe:
+        art = auftrag["anlass"]
+        if art == "ventil":
+            _ansage_ventil_rufen(art, auftrag)
+        elif art == "ende":
+            _ansage_quittiert(art, auftrag)
+        else:
+            ansage_rufen(art, auftrag, ruhig=True)
 
 
 def ansage_ereignis(art: str, daten: dict, cfg) -> str:
@@ -2373,17 +2538,11 @@ def ansage_ereignis(art: str, daten: dict, cfg) -> str:
     if art == "ventil_ok":
         name = str(daten.get("ventil") or "")
         befehl = str(daten.get("befehl") or "")
-        with _ANSAGE_SCHLOSS:
-            st = _ansage_stand()
-            je = st["ventil"].get(name)
-            if not isinstance(je, dict) or befehl not in je:
-                return ""
-            del je[befehl]
-            if not je:
-                del st["ventil"][name]
-            _ansage_stand_sichern()
+        if not _ansage_ventil_frei(name, befehl):
+            return ""
         _LOG.info("Ansage: die Stoerung am GARDENA-Ventil '%s' (%s) ist vorbei - eine neue wird "
                   "wieder angesagt.", name, befehl)
+        ansage_nachholen()
         return "quittiert"
     haken = ANSAGE_HAKEN.get(art)
     if haken is None:
@@ -2393,7 +2552,10 @@ def ansage_ereignis(art: str, daten: dict, cfg) -> str:
     except (TypeError, ValueError):
         an = False
     if not an and not meldung_will(cfg, art):     # 0.9.63: Ansage-Haken oder Meldung an SignalBot
+        if art == "ventil":
+            _ansage_ventil_frei(str(daten.get("ventil") or ""), str(daten.get("befehl") or ""))
         return "aus"
+    schon = False
     with _ANSAGE_SCHLOSS:
         st = _ansage_stand()
         if art == "ende":
@@ -2413,15 +2575,21 @@ def ansage_ereignis(art: str, daten: dict, cfg) -> str:
             je = st["ventil"].get(name)
             if not isinstance(je, dict):
                 je = st["ventil"][name] = {}
-            if befehl in je:
+            schon = befehl in je
+            if schon and "ventil|%s|%s" % (name, befehl) in st["noch"]:
+                return "gesperrt"
+            if schon:
                 _LOG.info("Ansage (ventil) unterdrueckt: die Stoerung am GARDENA-Ventil '%s' (%s) haelt "
                           "an - angesagt wird sie einmal, wieder erst nach ihrem Ende.", name, befehl)
-                return "gesperrt"
-            je[befehl] = int(time.time())
+            else:
+                je[befehl] = int(time.time())
             auftrag = {"anlass": "ventil", "zone": str(daten.get("zone") or ""), "ventil": name,
-                       "befehl": befehl}
+                       "befehl": befehl, "nur_fragen": int(schon), "seit": je[befehl]}
+        if not schon:
+            st["noch"][_ansage_schluessel(auftrag)] = {"seit": int(time.time()), "zuletzt": 0, "auftrag": auftrag}
         _ansage_stand_sichern()
-    return _ansage_starten(art, auftrag)
+    erg = _ansage_starten(art, auftrag, _ansage_ventil_rufen if art == "ventil" else _ansage_quittiert)
+    return "gesperrt" if schon else erg
 
 
 def ansage_sperre(daten: dict, cfg) -> str:
@@ -2449,6 +2617,11 @@ def ansage_sperre(daten: dict, cfg) -> str:
     elif not gruende and daten.get("zisterne_gekuerzt") == 1:
         gruende = ["zisterne_gekuerzt"]
     nacht = str(daten.get("nacht") or "")
+    try:
+        zahl = max(1, int(daten.get("zisterne_zonen") or 1))
+    except (TypeError, ValueError):
+        zahl = 1
+    _ansage_sperre_nachholen(gruende, nacht, zahl)
     if not gruende or not nacht:
         return ""
     try:
@@ -2458,20 +2631,18 @@ def ansage_sperre(daten: dict, cfg) -> str:
     if not an and not meldung_will(cfg, "sperre"):     # 0.9.63: Ansage-Haken oder Meldung an SignalBot
         return "aus"
     with _ANSAGE_SCHLOSS:
-        je = _ansage_stand()["sperre"]
-        schon = je.get("gruende") if je.get("nacht") == nacht and isinstance(je.get("gruende"), dict) else {}
+        schon = _ansage_sperre_schon(nacht)
         neu = [g for g in gruende if g not in schon]
         if not neu:
             return "gesperrt"
         if _ANSAGE_SPERRE_LAEUFT:
             return "laeuft"
         _ANSAGE_SPERRE_LAEUFT.append(1)
-    auftrag = {"anlass": "sperre", "grund": "beide" if len(neu) == 2 else neu[0]}
+        seit = _ansage_sperre_seit(nacht)
+    auftrag = {"anlass": "sperre", "grund": "beide" if len(neu) == 2 else neu[0],
+               "erneut": min([seit[g] for g in neu if g in seit] or [0])}
     if neu in (["zisterne"], ["zisterne_gekuerzt"]):
-        try:
-            auftrag["zonen"] = max(1, int(daten.get("zisterne_zonen") or 1))
-        except (TypeError, ValueError):
-            auftrag["zonen"] = 1
+        auftrag["zonen"] = zahl
     erg = _ansage_starten("sperre", auftrag, _ansage_sperre_rufen, (nacht, neu))
     if erg != "gestartet":
         with _ANSAGE_SCHLOSS:
@@ -2479,19 +2650,46 @@ def ansage_sperre(daten: dict, cfg) -> str:
     return erg
 
 
+def _ansage_sperre_schon(nacht: str) -> dict:
+    """Die in dieser Nacht schon gemeldeten Gruende (unter _ANSAGE_SCHLOSS)."""
+    je = _ansage_stand()["sperre"]
+    return dict(je["gruende"]) if je.get("nacht") == nacht and isinstance(je.get("gruende"), dict) else {}
+
+
+def _ansage_sperre_seit(nacht: str) -> dict:
+    """Grund -> erster Versuch, auf den die Bruecke nicht geantwortet hat (unter _ANSAGE_SCHLOSS)."""
+    je = _ansage_stand()["sperre"]
+    return dict(je["seit"]) if je.get("nacht") == nacht and isinstance(je.get("seit"), dict) else {}
+
+
+def _ansage_sperre_nachholen(gruende: list, nacht: str, zahl: int) -> None:
+    """Wie ansage_nachholen() fuer die Sperre: gilt der Grund fuer dieselbe Nacht noch, noch einmal fragen, sonst abraeumen."""
+    wartet = [s[7:] for s in merker_wartet(DATADIR) if s.startswith("sperre|")]
+    if not wartet:
+        return
+    with _ANSAGE_SCHLOSS:
+        schon = _ansage_sperre_schon(nacht)
+    rufe = []
+    for g in wartet:
+        gilt = all(x in gruende and x in schon for x in (("frost", "wind") if g == "beide" else (g,)))
+        rufe.append({"anlass": "sperre", "grund": g, "zonen": zahl, "nur_fragen" if gilt else "vorbei": 1})
+    _ansage_starten("sperre", rufe, _ansage_nachrufen)
+
+
 def _ansage_sperre_rufen(art: str, auftrag: dict, nacht: str, gruende: list) -> int:
     """Die Bruecke rufen und den Merker erst nach der Annahme setzen (0.9.49)."""
+    beginn = int(time.time())
     try:
         rc = ansage_rufen(art, auftrag, ruhig=True)
-        if rc == 0:
+        if rc not in (2, 3):
             with _ANSAGE_SCHLOSS:
-                st = _ansage_stand()
-                je = st["sperre"]
-                schon = je.get("gruende") if je.get("nacht") == nacht and isinstance(je.get("gruende"), dict) else {}
-                schon = dict(schon)
+                schon, seit = _ansage_sperre_schon(nacht), _ansage_sperre_seit(nacht)
                 for g in gruende:
-                    schon[g] = int(time.time())
-                st["sperre"] = {"nacht": nacht, "gruende": schon}
+                    if rc == 0:
+                        schon[g] = int(time.time())
+                    else:
+                        seit.setdefault(g, beginn)
+                _ansage_stand()["sperre"] = {"nacht": nacht, "gruende": schon, "seit": seit}
                 _ansage_stand_sichern()
         return rc
     finally:
@@ -2538,7 +2736,7 @@ def _ansage_zeile(roh: bytes) -> str:
 def ansage_rufen(art: str, auftrag: dict, ruhig: bool = False) -> int:
     """Die Bruecke aufrufen und ihren Rueckgabewert auswerten (ansage_cli()):
     0 gesendet, 1 gescheitert, 3 nichts gesendet ohne Fehler (etwa Ausgabe
-    aus), 2 Aufruf falsch. Negativ: nicht aufrufbar oder Zeitgrenze.
+    aus), 2 Aufruf falsch. Negativ: nicht aufrufbar, Zeitgrenze oder keine Antwortzeile.
     ruhig (0.9.49): Rueckgabe 3 nur auf Stufe DEBUG. 'sperre' fragt in jeder
     Nachtruhe bis zu jeden Rechengang neu; das soll keine Protokollzeile werden."""
     skript = os.path.join(HIER, "bw_ansage.php")
@@ -2559,9 +2757,10 @@ def ansage_rufen(art: str, auftrag: dict, ruhig: bool = False) -> int:
             _LOG.warning("Ansage (%s) nicht moeglich (%s).", art, type(f).__name__)
             return -3
     zeile = _ansage_zeile(r.stdout) or "(keine Antwortzeile)"
-    rc = r.returncode
+    rc = r.returncode if r.returncode not in (0, 3) or zeile.startswith("ANSAGE;") else -4
     if rc == 0:
-        _LOG.info("Ansage (%s) gesendet: %s", art, zeile)
+        if "KENNUNG=GELEGT" in zeile:
+            _LOG.info("Ansage (%s) gesendet: %s", art, zeile)
     elif rc == 3:
         _LOG.log(logging.DEBUG if ruhig else logging.INFO,
                  "Ansage (%s) nicht gesendet, kein Fehler: %s", art, zeile)
@@ -2579,21 +2778,25 @@ def ansage_sperre_selbstpruefung() -> list:
     """0.9.49: ansage_sperre() ohne Bruecke und ohne Datei. Rueckgabe [(ok, Text)]."""
     z: list = []
     g = globals()
-    alt = {k: g[k] for k in ("ansage_rufen", "json_schreiben", "_still_lesen")}
+    alt = {k: g[k] for k in ("ansage_rufen", "_merker_sichern", "_merker", "merker_wartet")}
     stand_alt = dict(_ANSAGE_STAND)
     datei: dict = {}
     rufe: list = []
+    fragen: list = []
+    wartet: dict = {}
     antwort = [0]
     cfg = {"ansage_sperre": 1}
 
     def _rufen(art, auftrag, ruhig=False):
-        rufe.append(auftrag.get("grund"))
+        if auftrag.get("nur_fragen") or auftrag.get("vorbei"):
+            fragen.append((auftrag.get("grund"), auftrag.get("nur_fragen", 0)))
+        else:
+            rufe.append(auftrag.get("grund"))
         return antwort[0]
 
-    def _schreiben(pfad, inhalt, *a, **k):
+    def _schreiben(pfad, inhalt):
         datei.clear()
         datei.update(inhalt)
-        return True
 
     def _los(nacht, frost=1, wind=0, c=None):
         e = ansage_ereignis("sperre", {"nacht": nacht, "frost": frost, "wind": wind},
@@ -2601,8 +2804,9 @@ def ansage_sperre_selbstpruefung() -> list:
         ansagen_abwarten(5.0)
         return e
 
-    g["ansage_rufen"], g["json_schreiben"] = _rufen, _schreiben
-    g["_still_lesen"] = lambda pfad: dict(datei)
+    g["ansage_rufen"], g["_merker_sichern"] = _rufen, _schreiben
+    g["_merker"] = lambda pfad: dict(datei)
+    g["merker_wartet"] = lambda ordner: dict(wartet)
     try:
         _ANSAGE_STAND.clear()
         z.append((_los("2026-11-05", c={"ansage_sperre": 0}) == "aus" and not rufe,
@@ -2625,6 +2829,12 @@ def ansage_sperre_selbstpruefung() -> list:
         _los("2026-11-06", 1, 1)
         z.append((rufe[-1] == "beide" and len(rufe) == 4,
                   "Sperre-Ansage: neue Nacht, beide Gruende, ein Satz"))
+        wartet["sperre|beide"] = "m@1"
+        _los("2026-11-06", 1, 1)
+        _los("2026-11-06", 1, 0)
+        _los("2026-11-07", 0, 0)
+        z.append((fragen == [("beide", 1), ("beide", 0), ("beide", 0)] and len(rufe) == 4,
+                  "Sperre-Ansage: was wartet, wird nachgefragt, solange die Sperre gilt, sonst abgeraeumt"))
     finally:
         g.update(alt)
         _ANSAGE_STAND.clear()
@@ -3493,9 +3703,12 @@ class Dienst:
         self.abgewiesen = False
         # Gardena-1: der GARDENA-Lauf (VentilFaden), gestartet in laufen().
         self.faden = None
+        self.beginn = time.monotonic()
 
     def anhalten(self, *_a) -> None:
         self.laeuft = False
+        if self.faden is not None:
+            self.faden.halt.set()     # das Ventil schliesst, auch wenn der Hauptlauf gerade wartet
 
     async def laufen(self) -> int:
         # C4/C5 (Durchgang 30.09.2026): die Konfiguration wird erst IM try
@@ -3603,7 +3816,7 @@ class Dienst:
                         _LOG.info("Zuordnung neu gelesen (Themen unveraendert).")
                     letzte_rechnung = 0.0      # sofort neu rechnen
 
-                if jetzt - letzte_rechnung >= max(600, takt):
+                if not 0 <= jetzt - letzte_rechnung < max(600, takt):     # auch nach einer zurueckgestellten Uhr
                     # Der ganze Rechengang steht unter einer Sperre.
                     #
                     # json_schreiben() ist unteilbar - eine halbe Datei kann
@@ -3636,36 +3849,24 @@ class Dienst:
                             letzte_rechnung = jetzt
                             raise _Uebersprungen()
                         json_schreiben(DATEI_ABBILD, abbild)
-                        alt_stand = json_lesen(DATEI_ZUSTAND)
-                        json_schreiben(DATEI_ZUSTAND, {
+                        zustand_schreiben({
                             "ok": abbild["ok"], "ts": abbild["ts"],
                             "et0": abbild.get("et0"),
                             "durchlaeufe": (abbild.get("plan") or {}).get("durchlaeufe", 0),
                             "gesperrt": (abbild.get("sperre") or {}).get("aktiv", 0),
-                            "meldezaehler": alt_stand.get("meldezaehler") or {},
-                            # Die beiden TAGESMARKEN werden uebernommen.
-                            #
-                            # Bis 0.9.21 ersetzte diese Zeile sie: 'stationstag'
-                            # war nach jedem Rechengang fort, und die Zeile
-                            # "Eigene Messquellen", die genau einmal am Tag
-                            # erscheinen soll, stand in JEDEM Rechengang im
-                            # Protokoll - bei Zehnminutentakt 144-mal am Tag.
-                            # Gemessen: drei Rechengaenge desselben Tages, drei
-                            # Zeilen; einmal() machte es schon richtig und kam
-                            # im selben Versuch auf eine.
-                            "meldetag": alt_stand.get("meldetag") or "",
-                            "stationstag": alt_stand.get("stationstag") or "",
                             "fehler": abbild.get("et0_fehler") or abbild.get("online_fehler") or ""})
                         n = veroeffentlichen(abbild, cfg)
-                        meldungen_pruefen(abbild, cfg)
+                        meldungen_pruefen(abbild, cfg, time.monotonic() - self.beginn)
                         # 0.9.49: erst hier, also nie aus einem Rechengang mit
                         # ausgefallener Quelle, und nicht aus --einmal.
                         sp_a = abbild.get("sperre") or {}
                         # 0.9.52: dazu der knappe Wasservorrat (Zonen ausgelassen), nur ohne Sperre.
                         zi_a = (abbild.get("plan") or {}).get("zisterne") or {}
+                        # In der Pause wird ohnehin nicht gegossen - dann sagt die Wettersperre nichts an.
+                        pause_a = int(sp_a.get("pause") or 0)
                         ansage_ereignis("sperre", {"nacht": abbild.get("datum"),
-                                                   "frost": sp_a.get("frost"),
-                                                   "wind": sp_a.get("wind"),
+                                                   "frost": 0 if pause_a else sp_a.get("frost"),
+                                                   "wind": 0 if pause_a else sp_a.get("wind"),
                                                    "zisterne": 1 if (zi_a.get("ausgelassen")
                                                                      and not sp_a.get("aktiv")) else 0,
                                                    # 0.9.53: nur gekuerzt -> eigener Satz
@@ -3693,17 +3894,7 @@ class Dienst:
                 # Zeile mit einem Schluesselnamen - ohne Typ, ohne
                 # Rueckverfolgung, ohne Zeilennummer.
                 _LOG.error("Rechengang fehlgeschlagen: %s", f, exc_info=True)
-                # Der Meldezaehler wird UEBERNOMMEN. Bis 0.9.18 ersetzte
-                # diese Zeile die ganze Datei: ausgerechnet die Lage, die
-                # zum Melden fuehren soll, setzte den Zaehler auf null
-                # zurueck, sobald dabei etwas schiefging. Seit 0.9.22 stehen
-                # beide Tagesmarken daneben, aus demselben Grund.
-                alt_stand = json_lesen(DATEI_ZUSTAND)
-                json_schreiben(DATEI_ZUSTAND, {
-                    "ok": 0, "ts": int(time.time()), "fehler": str(f),
-                    "meldezaehler": alt_stand.get("meldezaehler") or {},
-                    "meldetag": alt_stand.get("meldetag") or "",
-                    "stationstag": alt_stand.get("stationstag") or ""})
+                zustand_stoerung(f)
                 # M1/C4: auch das Abbild sagt ok=0; der Plan darin bleibt.
                 try:
                     with Rechensperre(0.0) as frei:
@@ -3721,9 +3912,12 @@ class Dienst:
             # Gruppe 2 (0.9.44, Entwurf bw E1): das Lebenszeichen in JEDEM Takt - auch nach einem
             # ausgelassenen oder gescheiterten Rechengang (mit der letzten brauchbaren Konfiguration).
             lebenszeichen_senden(cfg_gut)
-            for _ in range(takt * 2):
+            for i in range(takt * 2):
                 if not self.laeuft:
                     break
+                if i % 120 == 0:
+                    ansage_nachholen()
+                glocke_uebernehmen()
                 # 0.9.52: eine Marke "sofort rechnen" beendet das Warten.
                 if os.path.exists(DATEI_RECHNEN_JETZT):
                     break
@@ -3912,19 +4106,9 @@ def einmal() -> int:
                   "(ok, ts, zaehler) ueber MQTT gesendet." % (ausfall, n))
             return 1
         json_schreiben(DATEI_ABBILD, a)
-        # Die drei Tagesmarken werden UEBERNOMMEN, nicht ersetzt. Bis 0.9.20
-        # schrieb diese Zeile eine frische Zustandsdatei: ein Druck auf
-        # "Jetzt rechnen" setzte den Meldezaehler und die Tagesmarke der
-        # Stationslage auf null zurueck. Dieselbe Klasse wie der Fehler, den
-        # 0.9.19 in der Dienstschleife behoben hat.
-        alt = json_lesen(DATEI_ZUSTAND)
-        json_schreiben(DATEI_ZUSTAND, {"ok": a["ok"], "ts": a["ts"],
-                                       "et0": a.get("et0"),
-                                       "durchlaeufe": (a.get("plan") or {}).get("durchlaeufe", 0),
-                                       "meldezaehler": alt.get("meldezaehler") or {},
-                                       "meldetag": alt.get("meldetag") or "",
-                                       "stationstag": alt.get("stationstag") or "",
-                                       "fehler": a.get("et0_fehler") or ""})
+        zustand_schreiben({"ok": a["ok"], "ts": a["ts"], "et0": a.get("et0"),
+                           "durchlaeufe": (a.get("plan") or {}).get("durchlaeufe", 0),
+                           "fehler": a.get("et0_fehler") or ""})
         stationslage_protokollieren(a)
         n = veroeffentlichen(a, cfg)
     plan = a.get("plan") or {}
@@ -4166,6 +4350,7 @@ def main() -> int:
         if d.faden is not None:
             d.faden.halt.set()
             d.faden.join(9.0)
+        glocke_uebernehmen(ende=True)
         _LOG.info("Dienst beendet.")
         # C1: die PID-Datei loescht nur der Dienst, dessen Nummer darin
         # steht - sonst naehme ein endender zweiter Vorgang dem laufenden

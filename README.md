@@ -5,12 +5,30 @@ Standardverfahren **FAO-56**, wie viel Wasser der Boden je Zone verloren hat,
 zieht den erwarteten Regen der nächsten Tage ab und sagt Loxone, wie viele
 Durchläufe heute Nacht nötig sind.
 
-> **Fassung 0.9.68 — ungeprüft im Betrieb.** Die Rechnung selbst ist gegen das
+> **Fassung 0.9.69 — ungeprüft im Betrieb.** Die Rechnung selbst ist gegen das
 > veröffentlichte Rechenbeispiel aus FAO-56 geprüft; ob die Messwertzuordnung
 > zu Ihrer Wetterstation passt, zeigt erst der Betrieb. Diese Angabe stand bis
 > 0.9.6 auf „0.9.0“ und bis 0.9.18 auf „0.9.7“ — sechs
 > und dann elf Fassungen lang. Sie gehört zu den vier Stellen, die
 > `Werkzeuge/fassung_setzen.py` mitzieht.
+
+## Neu in 0.9.69
+
+- **Behoben – Meldung trotz Pause oder Sperre:** „Die Bewässerung kommt dem Bedarf nicht nach“ kam auch, wenn Sie die Bewässerung pausiert hatten oder eine Frost-, Sturm- oder Regensperre galt. Solange nicht gegossen werden soll, wird das jetzt weder gezählt noch gemeldet.
+- **Behoben – Frostansage in der Pause:** Bei eingeschalteter Frost- oder Sturmsperre kam die Ansage oder Nachricht auch während einer Pause jede Nacht neu. Jetzt schweigt sie, bis die Pause zu Ende ist. Gesperrt wird weiterhin genau wie bisher.
+- **Behoben – Ventilmeldung nach einem Neustart:** Startete der LoxBerry neu, während ein GARDENA-Ventil als offen gemerkt war, und war dessen Zeit inzwischen abgelaufen, kam „schließt nicht“, sobald die Verbindung noch nicht wieder stand. Das Ventil ist dann längst von selbst zu; jetzt steht das nur im Protokoll. Ist die Zeit noch nicht abgelaufen, wird ein gescheitertes Schließen weiterhin sofort gemeldet.
+- **Behoben – dieselbe Störung mehrmals am Tag:** Schwankte die Rechnung an der Grenze, meldete das Plugin „kommt dem Bedarf nicht nach“ am selben Tag mehrfach. Jetzt gilt je Störung höchstens eine Meldung am Tag. Die Hilfe sagt nun auch richtig, dass die beiden Felder Rechengänge zählen und keine Tage.
+- **Behoben – zwei Meldungen für einen knappen Wasservorrat:** Reichte das Wasser nicht für alle Zonen, kam nach „Wasservorrat knapp“ auch noch „kommt dem Bedarf nicht nach“. Jetzt kommt nur die erste; die zweite bleibt der Anlage vorbehalten, die wirklich zu wenig schafft.
+- **Behoben – Meldung bei jedem Rechengang:** Ließ sich der Datenordner nicht beschreiben, etwa weil die Speicherkarte voll war, kam „Wasservorrat knapp“ bei jeder Rechnung neu. Jetzt bleibt es auch dann bei einer Meldung am Tag, auch wenn der Dienst zwischendurch neu startet.
+- **Behoben – Ventil kurz hintereinander gestört:** Ließ sich ein GARDENA-Ventil nicht öffnen oder schließen, ging es dann wieder und war es kurz darauf erneut gestört, blieb die zweite Ansage und Nachricht aus. Jetzt kommt sie, sobald die vorige fünf Minuten zurückliegt.
+- **Behoben – Meldungen nach dem Ausschalten oder Anhalten:** Wer die Meldungen ausschaltet oder den Dienst im Reiter *Einstellungen* anhält, bekommt eine Störung, die danach noch oder wieder besteht, erneut gemeldet. Bisher galt sie weiter als gemeldet und blieb still.
+- **Behoben – Station nach dem Start:** Direkt nach dem Start des Dienstes liegen noch keine Werte der eigenen Wetterstation vor. Das zählt nicht mehr als Ausfall; beurteilt wird sie nach derselben Zeit wie im Healthcheck.
+- **Ansagen und SignalBot:** Steht dieselbe Meldung mehrfach in der Warteliste, geht sie nur einmal hinaus. Was während einer laufenden Ansage dazukommt, geht gleich danach hinaus und bleibt nicht liegen. Wird eine Meldung eingeschaltet, während die Störung schon besteht, kommt sie nach der üblichen Wartezeit einmal; bisher blieb sie aus. Bei einem gestörten Ventil ist das der nächste Versuch, der scheitert. Ist der MQTT-Broker gerade nicht erreichbar, geht die Meldung an SignalBot hinaus, sobald er wieder da ist; bisher ging sie verloren.
+- **Behoben – Meldung ohne MQTT-Broker verloren:** War der Broker gerade nicht erreichbar, als ein Ventil gestört war oder eine Frost- oder Sturmsperre begann, kam die Nachricht an SignalBot nie. Jetzt wird sie nachgeholt, solange die Störung oder die Sperre besteht.
+- **Zurückgestellte Uhr:** Wurde die Uhr des LoxBerry zurückgestellt, rechnete der Dienst erst wieder, als die alte Uhrzeit erreicht war. Jetzt rechnet er im gewohnten Abstand weiter.
+- **Behoben – offenes Ventil beim Anhalten:** Antwortete der Webserver des LoxBerry gerade nicht, während der Dienst angehalten wurde, konnte ein offenes GARDENA-Ventil bis zum Ende seiner Laufzeit offen bleiben. Jetzt schließt es sofort.
+- **LoxBerry gerade überlastet:** Nimmt der LoxBerry eine Ansage, eine Nachricht an SignalBot oder eine Benachrichtigung nicht an, etwa kurz nach einem Stromausfall, versucht es das Plugin in wachsendem Abstand erneut, auch nach einem Neustart. Bisher ging die Meldung dann verloren.
+- **Healthcheck bei voller oder gesperrter Speicherkarte:** Lassen sich Daten- oder Konfigurationsordner des Plugins nicht beschreiben, nennt der Healthcheck das jetzt als Warnung.
 
 ## Neu in 0.9.68
 
@@ -162,7 +180,7 @@ Durchläufe heute Nacht nötig sind.
 
 * **Was angesagt wird:** Nachtlauf beendet und Ventil gestört (dringend, also auch nachts), jeder Anlass mit eigenem Haken. Endet der Nachtlauf in der Nachtruhe, entfällt seine Ansage.
 * **Wohin:** ab Werk zugleich Loxone Music Server (braucht seine Adresse), Google-Lautsprecher über Chromecast4lox (braucht dort ein Standardgerät oder hier den Namen) und Amazon Echo über Alexa-NG. Ein Ziel, das nicht bereitsteht, wird ohne Fehler übergangen; der Reiter *Test* sagt, was ihm fehlt. Das Sprechtoken der beiden Plugins müssen Sie nicht abschreiben: Es wird übernommen, in der Konfiguration gespeichert und nachgezogen; ein von Hand eingetragenes bleibt.
-* **Wann nicht:** Nachtruhe 22 bis 7 Uhr (einstellbar, wird nicht nachgeholt; Dringendes spricht trotzdem), dieselbe Ansage höchstens einmal in 30 Minuten (einstellbar) und solange Loxone das retained MQTT-Thema `haus/ansage/ruhe` auf 1 setzt (das gilt auch für Dringendes). Die Testansage im Reiter *Test* spricht immer.
+* **Wann nicht:** Nachtruhe 22 bis 7 Uhr (einstellbar, wird nicht nachgeholt; Dringendes spricht trotzdem), dieselbe Ansage höchstens einmal in 30 Minuten (einstellbar; ein gestörtes Ventil höchstens alle fünf Minuten) und solange Loxone das retained MQTT-Thema `haus/ansage/ruhe` auf 1 setzt (das gilt auch für Dringendes). Die Testansage im Reiter *Test* spricht immer.
 * **Der Minutenlauf wartet nicht auf Lautsprecher:** Gesprochen wird in einem eigenen Vorgang.
 
 

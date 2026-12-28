@@ -920,7 +920,8 @@ class Lauf:
             self.melden(20, "GARDENA: %s geschlossen nach %d s%s (%s); %s."
                         % (wer, lief, (" - Abbruch: " + grund) if grund else "", beschreiben(r), buchung))
         else:
-            if not halt:
+            # Nach einem Neustart hat die Wolke ein abgelaufenes Ventil laengst geschlossen - nur Protokoll.
+            if not halt and not (self.frisch and t >= bis):
                 self._ansage("ventil", {"zone": s.get("name"), "ventil": s.get("ventil"),
                                         "befehl": "schliessen"}, cfg)
             self.melden(30, "GARDENA: %s Schliessen gescheitert%s: %s.%s Die Wolke schliesst das Ventil "
